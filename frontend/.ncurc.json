@@ -1,5 +1,3 @@
 {
-  "reject": [
-    "oxc-transform-react"
-  ]
+  "reject": ["oxc-transform-react"]
 }

@@ -1,28 +1,41 @@
-FROM python:3.15-alpine
+FROM python:3.15-alpine AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_ROOT_USER_ACTION=ignore
+
+FROM base AS builder
+
+WORKDIR /build
+
+COPY pyproject.toml .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --only-deps --wheel-dir=/wheels .
+
+COPY src src
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip wheel --no-deps --wheel-dir=/wheels .
+
+FROM base
+
+ENV PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_ROOT_USER_ACTION=ignore
+RUN apk add --no-cache ffmpeg
 
-RUN apk --no-cache upgrade && apk add --no-cache ffmpeg
-RUN --mount=type=tmpfs,target=/tmp/build \
-    --mount=type=bind,source=pyproject.toml,target=/tmp/build/pyproject.toml \
-    pip install --only-deps /tmp/build
-
-RUN --mount=type=tmpfs,target=/tmp/build \
-    --mount=type=bind,source=pyproject.toml,target=/tmp/build/pyproject.toml \
-    --mount=type=bind,source=src,target=/tmp/build/src,rw \
-    pip install --no-deps /tmp/build && \
+RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
+    pip install --no-index --find-links=/wheels ise_record && \
     pip uninstall -y pip
 
 COPY src/run_server.sh .
+
+# To be able to run as non-root by default. Normally we expect a bind mount at /app/data, in which
+# case the mounted directory's permissions will be used.
 RUN mkdir data && \
     chown 1000:1000 data && \
     ln -s /usr/local/bin/ise-rerender rerender.py
 
+# Run as non-root by default. We expect this to be overridden in deployment.
 USER 1000:1000
 ENTRYPOINT [ "/app/run_server.sh" ]
 
