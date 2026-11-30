@@ -14,7 +14,7 @@ dependencies = [
     "pydantic-settings~=2.16",
     "PyJWT[crypto]~=2.15",
     "PyOTP~=2.12",
-    "uvicorn~=0.54",
+    "uvicorn~=0.55",
 ]
 
 [project.scripts]
