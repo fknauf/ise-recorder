@@ -281,7 +281,7 @@ function OidcSessionProvider({ serverEnv, children }: Readonly<SessionProviderPr
       redirect_uri={callbackUrl}
       scope="openid profile email"
       automaticSilentRenew={true}
-      accessTokenExpiringNotificationTimeInSeconds={120}
+      accessTokenExpiringNotificationTimeInSeconds={50}
       max_age={serverEnv.oidcMaxAge}
       filterProtocolClaims={["nbf", "jti", "nonce", "acr", "amr", "azp", "at_hash"]} // don't filter auth_time. Otherwise same as default.
       onSigninCallback={onSigninCallback}
