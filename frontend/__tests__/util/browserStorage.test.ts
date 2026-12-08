@@ -1,10 +1,9 @@
 import { expect, test, afterEach, vi } from "vitest";
-import { commands } from "vitest/browser";
 import {
   deleteRecording,
-  downloadFile,
   gatherRecordingsList,
   getAllRecordingTracks,
+  getRecordingTrackData,
   openRecordingFileStream,
 } from "@/lib/utils/browserStorage";
 import { wipeOpfs } from "../helpers/opfs";
@@ -84,20 +83,6 @@ test("deleting a recording works", async () => {
   expect(list).toStrictEqual([]);
 });
 
-test("file download works", async () => {
-  const fooStream = await openRecordingFileStream("FOO", "stream.webm");
-  await fooStream.write("1234");
-  await fooStream.close();
-
-  const [download] = await Promise.all([
-    commands.listenForFileDownload(),
-    downloadFile("FOO", "stream.webm"),
-  ]);
-
-  expect(download.suggestedFilename).toBe("stream.webm");
-  expect(download.content).toBe("1234");
-});
-
 /** A file in a recording's directory, written the way recordLecture writes its tracks. */
 async function writeFile(recording: string, filename: string, content: string) {
   const stream = await openRecordingFileStream(recording, filename);
@@ -111,6 +96,24 @@ async function recordingDirectory(recording: string) {
   const recordings = await rootDir.getDirectoryHandle("recordings");
   return await recordings.getDirectoryHandle(recording);
 }
+
+test("a track's data is the file that was recorded", async () => {
+  await writeFile("FOO", "stream.webm", "1234");
+
+  const data = await getRecordingTrackData("FOO", "stream.webm");
+
+  expect(data.name).toBe("stream.webm");
+  expect(await data.text()).toBe("1234");
+});
+
+test("reading a track that is not there fails, and leaves nothing behind", async () => {
+  // a download of a recording deleted from another tab must not bring back an empty one
+  await expect(getRecordingTrackData("FOO", "stream.webm")).rejects.toMatchObject({
+    name: "NotFoundError",
+  });
+
+  expect(await gatherRecordingsList()).toStrictEqual([]);
+});
 
 test("a recording's tracks are its webm files, named after them", async () => {
   // what a re-upload sends: each track under the name the backend expects it by

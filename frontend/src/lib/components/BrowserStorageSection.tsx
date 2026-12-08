@@ -1,6 +1,6 @@
 "use client";
 
-import { Button, Group, RingProgress, Text, ThemeIcon } from "@mantine/core";
+import { Button, DownloadTrigger, Group, RingProgress, Text, ThemeIcon } from "@mantine/core";
 import { modals } from "@mantine/modals";
 import {
   TrashIcon,
@@ -14,7 +14,7 @@ import { useAppStore } from "../hooks/useAppStore";
 import { useBrowserStorage } from "../hooks/useBrowserStorage";
 import { useReupload } from "../hooks/useReupload";
 import { useServerEnv } from "../hooks/useServerEnv";
-import { downloadFile, RecordingFileList } from "../utils/browserStorage";
+import { getRecordingTrackData, RecordingFileList } from "../utils/browserStorage";
 import { showError } from "../utils/notifications";
 import { RecordingCard, RecordingCardSection } from "./RecordingCardSection";
 import { useAppSession } from "./SessionProvider";
@@ -70,27 +70,28 @@ function SavedRecordingCard({
   const uploadDisabled = isRecording || isUploading || (authRequired && !isAuthenticated);
   const deleteDisabled = isRecording || isUploading;
 
-  const onDownload = async (filename: string) => {
-    try {
-      await downloadFile(recording.name, filename);
-    } catch (e) {
-      showError(`Failed download of ${recording.name}/${filename}`, e);
-    }
-  };
-
   return (
     <RecordingCard title={recording.name} testid="bs-card-recording">
       <Button.Group orientation="vertical">
         {recording.files.map(({ name, size }) => (
-          <Button
+          <DownloadTrigger
             key={`download-${name}`}
-            disabled={isRecording}
-            onClick={() => onDownload(name)}
-            data-testid="bs-btn-download"
-            leftSection={<DownloadIcon />}
+            data={() => getRecordingTrackData(recording.name, name)}
+            fileName={name}
+            onError={(e) => showError(`Failed download of ${recording.name}/${name}`, e)}
           >
-            {name} {size !== undefined && `(${mibFormatter.format(size / 2 ** 20)} MiB)`}
-          </Button>
+            {({ download, loading }) => (
+              <Button
+                disabled={isRecording}
+                loading={loading}
+                onClick={download}
+                data-testid="bs-btn-download"
+                leftSection={<DownloadIcon />}
+              >
+                {name} {size !== undefined && `(${mibFormatter.format(size / 2 ** 20)} MiB)`}
+              </Button>
+            )}
+          </DownloadTrigger>
         ))}
       </Button.Group>
       {isUploading ? (

@@ -146,6 +146,36 @@ async def test_video_properties_without_crop_detection_uses_the_whole_frame(
     )
 
 
+@pytest.mark.asyncio
+async def test_video_properties_of_a_black_stream_uses_the_whole_frame(tmp_path: Path):
+    # A covered camera, say. cropdetect finds nothing to keep in any frame and reports an
+    # inverted rectangle (x1=1279 y1=799 x2=0 y2=0 here), which used to come out as a crop
+    # with a negative size. A 1x1 crop would be no better: ffmpeg rounds it down to 0x0 for
+    # yuv420p and the render fails.
+    #
+    # Generated rather than checked in, encoded the way the render encodes its own .webm
+    # output, so it needs nothing the server does not.
+    black_path = tmp_path / "full.webm"
+    await anyio.run_process(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=1280x800:rate=10:duration=1",
+            str(black_path),
+        ]
+    )
+
+    info = await video_properties(anyio.Path(black_path))
+
+    assert info == VideoProperties(
+        width=1280, height=800, crop=Rectangle(width=1280, height=800, left=0, top=0)
+    )
+
+
 def make_track(tempdir: str, names: list[str]) -> Path:
     """A track directory holding the named chunk files, each containing its own name."""
     track_path = Path(tempdir)

@@ -40,6 +40,14 @@ async function getRecordingFile(
   return await recordingDir.getFileHandle(filename, options);
 }
 
+export async function getRecordingTrackData(
+  recordingName: string,
+  filename: string
+) {
+  const handle = await getRecordingFile(recordingName, filename);
+  return await handle.getFile();
+}
+
 export interface RecordingTrackBlob {
   trackName: string;
   file: File;
@@ -114,32 +122,4 @@ export async function openRecordingFileStream(recordingName: string, filename: s
 export async function deleteRecording(recordingName: string) {
   const recordingsDir = await getRecordingsDirectory();
   await recordingsDir.removeEntry(recordingName, { recursive: true });
-}
-
-export async function downloadFile(recordingName: string, filename: string) {
-  // This is a bit hacky, but I haven't been able to come up with a cleaner
-  // way. Read file, create an object url for it, temporarily append a link
-  // to the document, click it programmatically and remove it again.
-  //
-  // It might be prudent to switch this to the File System Access API once
-  // that is widely available.
-
-  const fileHandle = await getRecordingFile(recordingName, filename);
-  const fileContents = await fileHandle.getFile();
-  const url = URL.createObjectURL(fileContents);
-
-  try {
-    const link = document.createElement("a");
-
-    link.href = url;
-    link.download = filename;
-    link.rel = "noopener";
-    link.hidden = true;
-
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  } finally {
-    URL.revokeObjectURL(url);
-  }
 }

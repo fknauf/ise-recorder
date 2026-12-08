@@ -9,12 +9,12 @@ dependencies = [
     "anyio~=4.16",
     "email-validator~=2.4",
     "fastapi~=0.165",
-    "httpx2~=2.17",
+    "httpx2~=2.18",
     "pathvalidate~=3.3",
     "pydantic-settings~=2.16",
     "PyJWT[crypto]~=2.15",
     "PyOTP~=2.12",
-    "uvicorn~=0.55",
+    "uvicorn~=0.56",
 ]
 
 [project.scripts]

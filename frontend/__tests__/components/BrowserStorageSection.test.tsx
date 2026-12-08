@@ -1,7 +1,8 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { commands } from "vitest/browser";
 import { BrowserStorageSection } from "@/lib/components/BrowserStorageSection";
 import { useActiveRecording } from "@/lib/hooks/useActiveRecording";
 import { AppStoreProvider, useAppStore } from "@/lib/hooks/useAppStore";
@@ -9,17 +10,24 @@ import { useBrowserStorage } from "@/lib/hooks/useBrowserStorage";
 import { useReupload } from "@/lib/hooks/useReupload";
 import { AppStoreState } from "@/lib/store/store";
 import { RecordingFileList } from "@/lib/utils/browserStorage";
-import { downloadFile, gatherRecordingsList } from "@/lib/utils/browserStorage";
+import { gatherRecordingsList } from "@/lib/utils/browserStorage";
 import { showError } from "@/lib/utils/notifications";
 import { ServerEnv } from "@/lib/utils/serverEnv";
 import { ExpandedSection, SECTION_ID } from "../helpers/ExpandedSection";
 import { MantineTestProvider } from "../helpers/mantine";
+import { wipeOpfs, writeRecordingFile } from "../helpers/opfs";
 import { aServerEnv } from "../helpers/serverEnv";
 
 vi.mock("@/lib/hooks/useActiveRecording");
 vi.mock("@/lib/hooks/useBrowserStorage");
 vi.mock("@/lib/hooks/useReupload");
-vi.mock("@/lib/utils/browserStorage");
+// Only the list the store reads when it mounts is set per test. The rest is the real module on
+// the browser's real storage, so the download tests see what the page does with a file rather
+// than which helper it calls to read it, and a reshuffle of those helpers does not break them.
+vi.mock(import("@/lib/utils/browserStorage"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  gatherRecordingsList: vi.fn(),
+}));
 vi.mock("@/lib/utils/notifications");
 
 const mockServerEnv = vi.fn<() => ServerEnv>();
@@ -91,7 +99,7 @@ async function renderSection() {
   await waitFor(() => expect(store.quota).toBeDefined());
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   // the list of unstreamed recordings is persisted
   localStorage.clear();
   // the provider looks at browser storage when it mounts. The store keeps only unstreamed
@@ -109,7 +117,72 @@ beforeEach(() => {
     progress: reuploadProgress.get(recordingName),
     reupload: async () => reupload(recordingName),
   }));
+
+  // every file the tests list is really there, holding its own path, so a download shows
+  // which file it read
+  for (const { name, files } of RECORDINGS) {
+    for (const file of files) {
+      await writeRecordingFile(name, file.name, contentOf(name, file.name));
+    }
+  }
+
+  // A page hands data it holds to the browser by clicking a link with a download attribute:
+  // Mantine's DownloadTrigger does, and so did the helper before it. The tests watch for that
+  // click instead of for how the component gets there, and swallow it so that they leave no
+  // real downloads behind. The one test about what reaches the browser lets it through.
+  downloads = [];
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    const fileName = this.download;
+    // read at once: the page revokes the link's address soon after the click
+    downloads.push(
+      fetch(this.href)
+        .then((response) => response.text())
+        .then((content) => ({ fileName, content })),
+    );
+  });
 });
+
+afterEach(async () => {
+  // Unmount first. testing-library's own cleanup runs only after this hook, and a section left
+  // mounted while the wipe waits on storage gets its transitions' timers firing outside act.
+  cleanup();
+  await wipeOpfs();
+});
+
+/** What each recording's file holds in these tests: its own path. */
+const contentOf = (recording: string, file: string) => `${recording}/${file}`;
+
+/** A download of one of the recordings' files, as the browser would get it. */
+const downloadOf = (recording: string, file: string): Download => ({
+  fileName: file,
+  content: contentOf(recording, file),
+});
+
+interface Download {
+  fileName: string;
+  content: string;
+}
+
+/** Downloads the page has started and not yet been checked for, oldest first. */
+let downloads: Promise<Download>[] = [];
+
+/**
+ * The download the last click started, once its file has been read. Fails if that click
+ * started none, or more than one.
+ *
+ * The file is read inside waitFor, as testing-library's waiting keeps React from warning
+ * about the button settling back from loading in the meantime.
+ */
+async function theDownload() {
+  const download = await waitFor(async () => {
+    expect(downloads).toHaveLength(1);
+    return await downloads[0];
+  });
+  downloads.splice(0);
+  return download;
+}
 
 const MiB = 2 ** 20;
 
@@ -147,7 +220,6 @@ test("BrowserStorageSection displays recordings and reacts to clicks", async () 
   const recordings = RECORDINGS;
 
   const onRemove = vi.fn();
-  const onDownload = vi.mocked(downloadFile);
 
   vi.mocked(useActiveRecording).mockReturnValue({
     state: "idle",
@@ -178,7 +250,7 @@ test("BrowserStorageSection displays recordings and reacts to clicks", async () 
   expect(fooDownloads[0]).toHaveTextContent("stream.webm (1.23 MiB)");
 
   await user.click(fooDownloads[0]);
-  expect(onDownload).toHaveBeenLastCalledWith("FOO_2025-12-11T213822.748Z", "stream.webm");
+  expect(await theDownload()).toEqual(downloadOf("FOO_2025-12-11T213822.748Z", "stream.webm"));
   await user.click(removeButton(srCards[0]));
   expect(onRemove).toHaveBeenLastCalledWith("FOO_2025-12-11T213822.748Z");
 
@@ -190,11 +262,11 @@ test("BrowserStorageSection displays recordings and reacts to clicks", async () 
   expect(barDownloads[2]).toHaveTextContent("audio-0.webm");
 
   await user.click(barDownloads[0]);
-  expect(onDownload).toHaveBeenLastCalledWith("BAR_2025-12-11T214230.418Z", "stream.webm");
+  expect(await theDownload()).toEqual(downloadOf("BAR_2025-12-11T214230.418Z", "stream.webm"));
   await user.click(barDownloads[1]);
-  expect(onDownload).toHaveBeenLastCalledWith("BAR_2025-12-11T214230.418Z", "overlay.webm");
+  expect(await theDownload()).toEqual(downloadOf("BAR_2025-12-11T214230.418Z", "overlay.webm"));
   await user.click(barDownloads[2]);
-  expect(onDownload).toHaveBeenLastCalledWith("BAR_2025-12-11T214230.418Z", "audio-0.webm");
+  expect(await theDownload()).toEqual(downloadOf("BAR_2025-12-11T214230.418Z", "audio-0.webm"));
   await user.click(removeButton(srCards[1]));
   expect(onRemove).toHaveBeenLastCalledWith("BAR_2025-12-11T214230.418Z");
 });
@@ -222,7 +294,6 @@ test("BrowserStorageSection disables buttons for the active recording", async ()
   const recordings = RECORDINGS;
 
   const onRemove = vi.fn();
-  const onDownload = vi.mocked(downloadFile);
 
   vi.mocked(useActiveRecording).mockReturnValue({
     state: "recording",
@@ -254,7 +325,7 @@ test("BrowserStorageSection disables buttons for the active recording", async ()
   expect(removeButton(srCards[0])).toBeEnabled();
 
   await user.click(fooDownloads[0]);
-  expect(onDownload).toHaveBeenLastCalledWith("FOO_2025-12-11T213822.748Z", "stream.webm");
+  expect(await theDownload()).toEqual(downloadOf("FOO_2025-12-11T213822.748Z", "stream.webm"));
   await user.click(removeButton(srCards[0]));
   expect(onRemove).toHaveBeenLastCalledWith("FOO_2025-12-11T213822.748Z");
 
@@ -265,13 +336,12 @@ test("BrowserStorageSection disables buttons for the active recording", async ()
   }
   expect(removeButton(srCards[1])).toBeDisabled();
 
-  onDownload.mockClear();
   onRemove.mockClear();
 
   for (const download of barDownloads) {
     await user.click(download);
   }
-  expect(onDownload).not.toHaveBeenCalled();
+  expect(downloads).toHaveLength(0);
   await user.click(removeButton(srCards[1]));
   expect(onRemove).not.toHaveBeenCalled();
 });
@@ -417,7 +487,7 @@ test("the downloads stay available while a re-upload is running", async () => {
   const [download] = downloadButtons(cards[1]);
   expect(download).toBeEnabled();
   await userEvent.click(download);
-  expect(downloadFile).toHaveBeenLastCalledWith("BAR_2025-12-11T214230.418Z", "stream.webm");
+  expect(await theDownload()).toEqual(downloadOf("BAR_2025-12-11T214230.418Z", "stream.webm"));
 });
 
 test("a card keeps its height while its re-upload runs", async () => {
@@ -574,16 +644,52 @@ test("a confirmed delete that fails is reported", async () => {
 });
 
 test("a download that fails is reported", async () => {
-  // deleted from another tab since the list was read, say
-  const failure = new DOMException("gone", "NotFoundError");
-  vi.mocked(downloadFile).mockRejectedValue(failure);
   const cards = await renderWithBackend();
+  // deleted from another tab since the list was read, say
+  await wipeOpfs();
 
   await userEvent.click(downloadButtons(cards[0])[0]);
 
   await waitFor(() =>
-    expect(showError).toHaveBeenCalledWith(expect.stringContaining("stream.webm"), failure),
+    expect(showError).toHaveBeenCalledWith(
+      expect.stringContaining("stream.webm"),
+      expect.objectContaining({ name: "NotFoundError" }),
+    ),
   );
+  expect(downloads).toHaveLength(0);
+});
+
+test("a download hands the file to the browser under its own name", async () => {
+  vi.mocked(HTMLAnchorElement.prototype.click).mockRestore();
+  const cards = await renderWithBackend();
+  const [button] = downloadButtons(cards[0]);
+
+  const listening = commands.listenForFileDownload();
+  await userEvent.click(button);
+  await waitFor(() => expect(button).not.toHaveAttribute("data-loading"));
+  // the browser reports the download on its own time, which the button's spinner takes to fade
+  const download = await act(() => listening);
+
+  expect(download.suggestedFilename).toBe("stream.webm");
+  expect(download.content).toBe(contentOf("FOO_2025-12-11T213822.748Z", "stream.webm"));
+});
+
+test("a download shows that it is reading the file, and is not started twice", async () => {
+  // A long recording takes a moment to read out of browser storage. Held up here where the
+  // browser hands the file over, which is the only way to read one from there.
+  const { promise, resolve } = Promise.withResolvers<File>();
+  const read = vi.spyOn(FileSystemFileHandle.prototype, "getFile").mockReturnValue(promise);
+  const cards = await renderWithBackend();
+  const [download] = downloadButtons(cards[0]);
+
+  await userEvent.click(download);
+  await waitFor(() => expect(download).toHaveAttribute("data-loading"));
+  await userEvent.click(download);
+
+  resolve(new File(["1234"], "stream.webm"));
+  await waitFor(() => expect(download).not.toHaveAttribute("data-loading"));
+  expect(await theDownload()).toEqual({ fileName: "stream.webm", content: "1234" });
+  expect(read).toHaveBeenCalledOnce();
 });
 
 test("a delete without a question that fails is reported", async () => {

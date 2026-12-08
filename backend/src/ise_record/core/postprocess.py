@@ -154,6 +154,13 @@ async def video_properties(path: Path) -> VideoProperties:
     crop_right = max((int(p["tags"]["lavfi.cropdetect.x2"]) for p in packets), default=width - 1)
     crop_bottom = max((int(p["tags"]["lavfi.cropdetect.y2"]) for p in packets), default=height - 1)
 
+    if crop_right < crop_left or crop_bottom < crop_top:
+        # Happens when a stream is completely black, so cropping would be meaningless.
+        crop_left = 0
+        crop_top = 0
+        crop_right = width - 1
+        crop_bottom = height - 1
+
     logger.debug(
         "%s: size=%dx%d, crop=%d,%d-%d,%d",
         path,
