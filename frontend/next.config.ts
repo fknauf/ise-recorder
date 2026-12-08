@@ -4,6 +4,7 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   output: "standalone",
   reactCompiler: true,
+  agentRules: false,
   async headers() {
     return [
       {
