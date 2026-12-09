@@ -17,11 +17,14 @@ fixture then covers the rest: a cached Settings from an earlier test cannot leak
 # pylint: disable=redefined-outer-name
 
 from collections.abc import Iterator
+import importlib
 import os
 
 from anyio import Path
 from fastapi.testclient import TestClient
 import pytest
+
+from ise_record.glue.settings import get_settings
 
 # matches SettingsConfigDict(env_prefix=...); pydantic matches it case-insensitively, so
 # clearing it case-insensitively too avoids a lowercase var slipping through
@@ -39,15 +42,16 @@ scrub_deployment_environment()
 # Importing the server builds its module-level app, and a deployment that says nothing about
 # authentication refuses to start -- by design, so an open backend is never an accident. Say
 # something for the duration of the import only: every test then states for itself which
-# kind of deployment it is, and the defaults apply to any test that does not.
+# kind of deployment it is, and the defaults apply to any test that does not. The harness
+# imports the server too, so this has to come first.
 os.environ["ISE_RECORD_AUTH"] = "disabled"
-from ise_record.server import create_app
+importlib.import_module("ise_record.server")
 
 del os.environ["ISE_RECORD_AUTH"]
 
-from ise_record.settings import AuthBackend, get_settings, OidcSettings, Settings
+from ise_record.settings import AuthBackend, OidcSettings, Settings
 
-from .harness import AUDIENCE, Provider
+from .harness import AUDIENCE, observed_app, Provider
 
 
 @pytest.fixture(autouse=True)
@@ -93,5 +97,5 @@ def auth_settings(provider: Provider, tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def auth_client(auth_settings: Settings) -> Iterator[TestClient]:
-    with TestClient(create_app(auth_settings)) as test_client:
+    with TestClient(observed_app(auth_settings)) as test_client:
         yield test_client

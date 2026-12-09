@@ -5,20 +5,17 @@ background job implementation + accessor for the job-slot semaphore
 import asyncio
 from contextlib import ExitStack
 import logging
+from typing import Annotated
 
 from anyio import Path
-from fastapi import Request
+from fastapi import Depends
 
 from ise_record.core.postprocess import postprocess_recording
 from ise_record.core.reporting import send_report
+from ise_record.glue.settings import SettingsDep
 from ise_record.settings import SmtpSettings
 
 logger = logging.getLogger(__name__)
-
-
-async def get_jobs_semaphore(request: Request) -> asyncio.Semaphore:
-    """Global jobs semaphore, allows waiting for a slot to run"""
-    return request.app.state.jobs_semaphore
 
 
 async def postprocessing_task(
@@ -52,3 +49,11 @@ async def postprocessing_task(
             )
     else:
         logger.debug("Not sending report: SMTP not configured.")
+
+
+async def _get_jobs_semaphore(settings: SettingsDep) -> asyncio.Semaphore:
+    """Global jobs semaphore, allows waiting for a slot to run"""
+    return asyncio.Semaphore(settings.max_parallel_jobs)
+
+
+JobsSemaphoreDep = Annotated[asyncio.Semaphore, Depends(_get_jobs_semaphore, scope="lifespan")]

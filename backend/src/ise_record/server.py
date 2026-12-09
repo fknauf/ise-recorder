@@ -4,9 +4,8 @@ ISE-Recorder backend service. Stores chunk files and does postprocessing.
 This module defines the HTTP API endpoints and validates inputs.
 """
 
-import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, ExitStack
+from contextlib import ExitStack
 from dataclasses import dataclass
 import logging
 from typing import Annotated
@@ -27,17 +26,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import Field
 
-from ise_record.core.auth import UserInfo
 from ise_record.core.logconfig import setup_logging
 from ise_record.core.postprocess import OUTPUT_FILENAME
 from ise_record.core.recordings import (
     raw_download_zipstream,
     RecordingDiskState,
 )
-from ise_record.glue.auth import get_user_info, load_oidc_client, OidcServerState
-from ise_record.glue.enclave import Enclave, get_enclave, get_enclave_by_user_digest
+from ise_record.glue.auth import UserInfoDep
+from ise_record.glue.enclave import EnclaveByUserDigestDep, EnclaveDep
 from ise_record.glue.jobs import (
-    get_jobs_semaphore,
+    JobsSemaphoreDep,
     postprocessing_task,
 )
 from ise_record.glue.models import (
@@ -48,15 +46,16 @@ from ise_record.glue.models import (
     UnfinishedRecording,
 )
 from ise_record.glue.recordings import purge_recording, user_recordings_list
-from ise_record.glue.reporting import get_report_recipient
-from ise_record.settings import get_settings, Settings
+from ise_record.glue.reporting import ReportRecipientDep
+from ise_record.glue.settings import get_settings, SettingsDep
+from ise_record.settings import Settings
 
 setup_logging()
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 
-def _require_auth_configured(settings: Annotated[Settings, Depends(get_settings)]) -> None:
+def _require_auth_configured(settings: SettingsDep) -> None:
     if not settings.auth_required:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -109,8 +108,8 @@ async def _get_request_exit_stacks() -> AsyncGenerator[HandoverExitStacks]:
 )
 async def upload_chunk_endpoint(
     request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-    enclave: Annotated[Enclave, Depends(get_enclave)],
+    settings: SettingsDep,
+    enclave: EnclaveDep,
     location: Annotated[ChunkLocation, Path()],
 ) -> None:
     """
@@ -153,10 +152,10 @@ async def schedule_job_endpoint(  # pylint: disable=too-many-arguments,too-many-
     background_tasks: BackgroundTasks,
     # mention scope explicitly here because in this one case we really depend on request scope.
     exit_stacks: Annotated[HandoverExitStacks, Depends(_get_request_exit_stacks, scope="request")],
-    settings: Annotated[Settings, Depends(get_settings)],
-    enclave: Annotated[Enclave, Depends(get_enclave)],
-    jobs_semaphore: Annotated[asyncio.Semaphore, Depends(get_jobs_semaphore)],
-    report_recipient: Annotated[str | None, Depends(get_report_recipient)],
+    settings: SettingsDep,
+    enclave: EnclaveDep,
+    jobs_semaphore: JobsSemaphoreDep,
+    report_recipient: ReportRecipientDep,
     recording: SafeRecording,
 ) -> RecordingResponse:
     """Endpoint for the scheduling of postprocessing jobs"""
@@ -197,7 +196,7 @@ async def schedule_job_endpoint(  # pylint: disable=too-many-arguments,too-many-
 
 @router.get("/recordings", dependencies=[Depends(_require_auth_configured)])
 async def recordings_list_endpoint(
-    enclave: Annotated[Enclave, Depends(get_enclave)],
+    enclave: EnclaveDep,
 ) -> list[RecordingResponse]:
     """Endpoint to obtain a list of completed and rendering recordings for the active user"""
     return await user_recordings_list(enclave)
@@ -209,8 +208,8 @@ async def recordings_list_endpoint(
     dependencies=[Depends(_require_auth_configured)],
 )
 async def purge_endpoint(
-    enclave: Annotated[Enclave, Depends(get_enclave)],
-    user_info: Annotated[UserInfo | None, Depends(get_user_info)],
+    enclave: EnclaveDep,
+    user_info: UserInfoDep,
     recording: SafeRecording,
 ) -> None:
     """Endpoint to purge a recording directory"""
@@ -221,7 +220,7 @@ async def purge_endpoint(
     "/downloads/{user_digest}/{recording}", dependencies=[Depends(_require_auth_configured)]
 )
 async def download_endpoint(
-    enclave: Annotated[Enclave | None, Depends(get_enclave_by_user_digest)],
+    enclave: EnclaveByUserDigestDep,
     recording: SafeRecording,
     totp: Annotated[str, Field(pattern=r"\A[0-9]+\z")],
 ) -> FileResponse:
@@ -238,7 +237,7 @@ async def download_endpoint(
 
 # Claim as a dependency so the claim survives until the streaming response is finished
 async def _claimed_raw_recording_dir(
-    enclave: Annotated[Enclave | None, Depends(get_enclave_by_user_digest)],
+    enclave: EnclaveByUserDigestDep,
     recording: SafeRecording,
     totp: Annotated[str, Field(pattern=r"\A[0-9]+\z")],
 ) -> AsyncGenerator[anyio.Path]:
@@ -281,21 +280,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     override_settings = settings
     settings = settings if settings is not None else get_settings()
 
-    @asynccontextmanager
-    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-        if settings.auth_required:
-            # Attempt to load openid config at application start instead of first request. This
-            # isn't strictly necessary but will log an error if the openid provider is unreachable.
-            await load_oidc_client(application.state, settings.oidc)
-        else:
-            logger.warning("AUTH is disabled -- endpoints are unauthenticated")
-        yield
-
-    application = FastAPI(lifespan=lifespan)
-
-    application.state.oidc = OidcServerState()
-    application.state.jobs_semaphore = asyncio.Semaphore(settings.max_parallel_jobs)
-    application.state.enclaves = dict[str | None, Enclave]()
+    application = FastAPI()
 
     if override_settings is not None:
         application.dependency_overrides[get_settings] = lambda: override_settings

@@ -20,10 +20,14 @@ a pathlib.Path first; a sync call on an anyio.Path would only make a coroutine a
 # pylint: disable=missing-function-docstring
 # pylint: disable=too-many-instance-attributes
 
-from contextlib import AbstractContextManager
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timedelta, UTC
+import functools
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import inspect
 import json
 import os
 from pathlib import Path
@@ -37,11 +41,18 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import jwt
-import pyotp
+from pyotp.totp import TOTP
 
 from ise_record.core.recordings import RecordingActivity
-from ise_record.glue.enclave import Enclave
-from ise_record.settings import get_settings, Settings
+from ise_record.glue.auth import _get_oidc_server_state  # pyright: ignore[reportPrivateUsage]
+from ise_record.glue.enclave import (
+    _get_enclave_registry,  # pyright: ignore[reportPrivateUsage]
+    Enclave,
+)
+from ise_record.glue.jobs import _get_jobs_semaphore  # pyright: ignore[reportPrivateUsage]
+from ise_record.glue.settings import get_settings
+from ise_record.server import create_app
+from ise_record.settings import Settings
 
 CLIENT_ID = "ise-recorder"
 # Distinct from CLIENT_ID on purpose, and that is the normal deployment: an OIDC ID token's
@@ -368,12 +379,96 @@ def follow_raw_download(client: TestClient, entry: dict[str, Any]):
     return client.get(urljoin("/api/", entry["rawDownloadUrl"]))
 
 
-def app_of(client: TestClient) -> FastAPI:
-    """The application behind a client, typed -- TestClient only promises an ASGI app."""
+def app_of(client: TestClient | FastAPI) -> FastAPI:
+    """
+    The application behind a client, typed -- TestClient only promises an ASGI app. An app is
+    its own, for the tests that talk ASGI to it directly.
+    """
+    if isinstance(client, FastAPI):
+        return client
     return client.app  # type: ignore[return-value]
 
 
-def enclave_of(client: TestClient, user_home: Path | anyio.Path) -> Enclave:
+# --- what the app's lifespan made ---------------------------------------------
+#
+# The app's shared state -- the enclaves, the job slots, the OIDC client and its user cache --
+# is made by lifespan dependencies at startup and kept where FastAPI keeps them, out of a
+# test's reach. An observer stands in for each of them: it calls the real dependency and keeps
+# what it made, so a test can look at the very objects the requests are handed, and can tell
+# how often they were made.
+
+LIFESPAN_DEPENDENCIES: tuple[Callable[..., Any], ...] = (
+    _get_enclave_registry,
+    _get_jobs_semaphore,
+    _get_oidc_server_state,
+)
+
+
+class LifespanObserver:  # pylint: disable=too-few-public-methods
+    """Stands in for a lifespan dependency: makes what it makes, and keeps it."""
+
+    def __init__(self, dependency: Callable[..., Any]) -> None:
+        # FastAPI reads the dependency's own parameters through __wrapped__
+        functools.update_wrapper(self, dependency)
+        self.dependency = dependency
+        self.made: list[Any] = []
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        value = self.dependency(*args, **kwargs)
+        if inspect.isawaitable(value):
+            value = await value
+        self.made.append(value)
+        return value
+
+
+def observed_app(settings: Settings) -> FastAPI:
+    """create_app, with an observer on each lifespan dependency."""
+    app = create_app(settings)
+    for dependency in LIFESPAN_DEPENDENCIES:
+        app.dependency_overrides[dependency] = LifespanObserver(dependency)
+    return app
+
+
+def lifespan_value(app: FastAPI, dependency: Callable[..., Any]) -> Any:
+    """What the lifespan dependency made for this app -- once, or the test fails here."""
+    observer = app.dependency_overrides.get(dependency)
+    assert isinstance(observer, LifespanObserver), "the app was not made with observed_app"
+    assert len(observer.made) == 1, (
+        f"{dependency.__name__} was made {len(observer.made)} times; "
+        "is the app's lifespan running, and only once?"
+    )
+    return observer.made[0]
+
+
+@asynccontextmanager
+async def lifespan_of(app: FastAPI) -> AsyncGenerator[dict[str, Any]]:
+    """
+    Run the app's lifespan in the test's own event loop, for the tests that talk ASGI to the app
+    directly. Yields the lifespan state, which every request scope has to carry a copy of -- a
+    server would put it there.
+
+    A TestClient would run the lifespan on an event loop of its own, and what the lifespan made
+    there (the semaphore, the enclaves' locks) is not for use from the test's.
+    """
+    state: dict[str, Any] = {}
+    to_app = asyncio.Queue[dict[str, Any]]()
+    from_app = asyncio.Queue[dict[str, Any]]()
+    scope: dict[str, Any] = {"type": "lifespan", "asgi": {"version": "3.0"}, "state": state}
+    running = asyncio.create_task(app(scope, to_app.get, from_app.put))  # type: ignore[arg-type]
+
+    await to_app.put({"type": "lifespan.startup"})
+    started = await from_app.get()
+    assert started["type"] == "lifespan.startup.complete", started
+    try:
+        yield state
+    finally:
+        await to_app.put({"type": "lifespan.shutdown"})
+        stopped = await from_app.get()
+        assert stopped["type"] == "lifespan.shutdown.complete", stopped
+        await running
+
+
+def enclave_of(client: TestClient | FastAPI, user_home: Path | anyio.Path) -> Enclave:
     """
     The enclave whose recordings live in `user_home`, filed where the server looks for it, and
     made here if no request has made it yet.
@@ -388,13 +483,13 @@ def enclave_of(client: TestClient, user_home: Path | anyio.Path) -> Enclave:
     app = app_of(client)
     settings: Settings = app.dependency_overrides[get_settings]()
     key = user_home.name if settings.auth_required else None
-    enclaves: dict[str | None, Enclave] = app.state.enclaves
+    enclaves: dict[str | None, Enclave] = lifespan_value(app, _get_enclave_registry)
 
     return enclaves.setdefault(key, Enclave(key, anyio.Path(user_home)))
 
 
 def activity_of(
-    client: TestClient, user_home: Path | anyio.Path, recording: str
+    client: TestClient | FastAPI, user_home: Path | anyio.Path, recording: str
 ) -> RecordingActivity:
     """What, if anything, has claimed one of `user_home`'s recordings right now."""
     return enclave_of(client, user_home).activity(recording)
@@ -419,9 +514,7 @@ def purge_in_flight(
     return enclave_of(client, user_home).claim_purging(recording)
 
 
-def otp_generator_of(
-    client: TestClient, user_home: Path | anyio.Path, recording: str
-) -> pyotp.TOTP:
+def otp_generator_of(client: TestClient, user_home: Path | anyio.Path, recording: str) -> TOTP:
     """
     The generator behind the OTPs in a recording's download links.
 

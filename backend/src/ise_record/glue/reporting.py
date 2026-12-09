@@ -9,9 +9,10 @@ from fastapi import Depends
 
 from ise_record.core.auth import UserInfo
 from ise_record.core.reporting import normalize_recipient
-from ise_record.glue.auth import get_user_info
+from ise_record.glue.auth import UserInfoDep
 from ise_record.glue.models import RenderRequest
-from ise_record.settings import get_settings, Settings, SmtpRecipientSource
+from ise_record.glue.settings import SettingsDep
+from ise_record.settings import SmtpRecipientSource
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +44,10 @@ def _normalized_recipient_address(
     return normalize_recipient(raw_address, allowed_domains)
 
 
-def get_report_recipient(
+def _get_report_recipient(
     render: RenderRequest,
-    settings: Annotated[Settings, Depends(get_settings)],
-    user_info: Annotated[UserInfo | None, Depends(get_user_info)],
+    settings: SettingsDep,
+    user_info: UserInfoDep,
 ) -> str | None:
     """FastAPI dependable to retrieve the report recipient address for a postprocessing job"""
     if settings.smtp is None:
@@ -60,3 +61,6 @@ def get_report_recipient(
             return recipient
 
     return None
+
+
+ReportRecipientDep = Annotated[str | None, Depends(_get_report_recipient)]

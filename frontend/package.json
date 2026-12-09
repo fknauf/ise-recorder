@@ -19,7 +19,7 @@
     "@mantine/modals": "^9.9.0",
     "@mantine/notifications": "^9.9.0",
     "@phosphor-icons/react": "^2.1.10",
-    "glob": "^15.0.2",
+    "glob": "^15.0.3",
     "next": "^16.5.1",
     "oidc-client-ts": "^3.5.0",
     "oxfmt": "^0.82.0",

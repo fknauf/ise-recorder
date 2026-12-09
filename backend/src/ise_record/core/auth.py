@@ -30,7 +30,8 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
     WrapValidator,
 )
-import pyotp
+from pyotp import random_base32
+from pyotp.totp import TOTP
 
 REQUIRED_CLAIMS = ("exp", "iat", "iss", "aud", "sub")
 JWKS_CACHE_SECONDS = 1800.0
@@ -197,7 +198,7 @@ class DownloadTotpAuthority:
     """
 
     def __init__(self):
-        self.factories = dict[str, pyotp.TOTP]()
+        self.factories = dict[str, TOTP]()
 
     def generate(self, key: str) -> str:
         """Generate a TOTP that authorizes the download of a specific processed recording"""
@@ -205,9 +206,7 @@ class DownloadTotpAuthority:
         if key in self.factories:
             totp = self.factories[key]
         else:
-            totp = pyotp.TOTP(
-                pyotp.random_base32(), digits=10, digest=hashlib.sha3_256, interval=120
-            )
+            totp = TOTP(random_base32(), digits=10, digest=hashlib.sha3_256, interval=120)
             self.factories[key] = totp
 
         return totp.now()

@@ -15,7 +15,9 @@ import pytest
 
 from ise_record.core.auth import UserInfo
 from ise_record.glue.models import RenderRequest
-from ise_record.glue.reporting import get_report_recipient
+from ise_record.glue.reporting import (
+    _get_report_recipient,  # pyright: ignore[reportPrivateUsage]
+)
 from ise_record.settings import AuthBackend, Settings, SmtpRecipientSource, SmtpSettings
 
 REQUEST = SmtpRecipientSource.REQUEST
@@ -50,7 +52,7 @@ def deployment(
 def recipient_for(
     settings: Settings, user: UserInfo | None, recipient: str | None = OVERRIDE
 ) -> str | None:
-    return get_report_recipient(RenderRequest(recipient=recipient), settings, user)
+    return _get_report_recipient(RenderRequest(recipient=recipient), settings, user)
 
 
 # --- each source on its own ------------------------------------------------

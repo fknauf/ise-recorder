@@ -17,14 +17,19 @@ from pathlib import Path
 import shutil
 
 import anyio
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 import pytest
 from pytest_mock import MockerFixture
 
 from ise_record.core.auth import UserInfo
 from ise_record.core.recordings import RecordingActivity, RecordingDiskState
 from ise_record.core.user_home import prepare_user_home_dir
-from ise_record.glue.enclave import Enclave, get_enclave, get_enclave_by_user_digest
+from ise_record.glue.enclave import (
+    _get_enclave,  # pyright: ignore[reportPrivateUsage]
+    _get_enclave_by_user_digest,  # pyright: ignore[reportPrivateUsage]
+    _get_enclave_registry,  # pyright: ignore[reportPrivateUsage]
+    Enclave,
+)
 from ise_record.settings import Settings
 
 from ..harness import (
@@ -36,27 +41,34 @@ from ..harness import (
     link_parts,
     stray,
 )
-from .conftest import request_for
+
+Enclaves = dict[str | None, Enclave]
 
 
 def user(sub: str, preferred_username: str | None) -> UserInfo:
-    """The caller as get_user_info would hand them over"""
+    """The caller as the user-info dependency would hand them over"""
     return UserInfo(sub=sub, preferred_username=preferred_username)
+
+
+@pytest.fixture
+def enclaves() -> Enclaves:
+    """The app's enclaves, as its lifespan makes them."""
+    return _get_enclave_registry()
 
 
 @pytest.mark.asyncio
 async def test_the_home_directory_is_prepared_under_destdir(
-    request_: Request, auth_settings: Settings, tmp_path: Path
+    enclaves: Enclaves, auth_settings: Settings, tmp_path: Path
 ):
-    enclave = await get_enclave(request_, auth_settings, user("abc", "lecturer"))
+    enclave = await _get_enclave(enclaves, auth_settings, user("abc", "lecturer"))
 
     assert enclave.recording_dir("GVS_2025").is_relative_to(tmp_path / digest_of("abc"))
     assert home_entries(tmp_path) == {digest_of("abc"), alias_of("lecturer", digest_of("abc"))}
 
 
 @pytest.mark.asyncio
-async def test_a_new_enclave_has_nothing_running(request_: Request, auth_settings: Settings):
-    enclave = await get_enclave(request_, auth_settings, user("abc", "lecturer"))
+async def test_a_new_enclave_has_nothing_running(enclaves: Enclaves, auth_settings: Settings):
+    enclave = await _get_enclave(enclaves, auth_settings, user("abc", "lecturer"))
 
     assert enclave.activity("GVS_2025") == RecordingActivity.NONE
     assert not enclave.verify_totp("0000000000", "GVS_2025")
@@ -64,7 +76,7 @@ async def test_a_new_enclave_has_nothing_running(request_: Request, auth_setting
 
 @pytest.mark.asyncio
 async def test_an_open_deployment_shares_destdir(settings: Settings, tmp_path: Path):
-    enclave = await get_enclave(request_for(settings), settings, None)
+    enclave = await _get_enclave(_get_enclave_registry(), settings, None)
 
     assert enclave.recording_dir("GVS_2025").is_relative_to(tmp_path)
     assert enclave.user_digest() is None
@@ -75,37 +87,37 @@ async def test_an_open_deployment_shares_destdir(settings: Settings, tmp_path: P
 async def test_every_caller_of_an_open_deployment_gets_the_same_enclave(settings: Settings):
     # there is nobody to tell apart, so a job one browser scheduled has to block the uploads
     # of every other
-    request = request_for(settings)
+    enclaves = _get_enclave_registry()
 
-    first = await get_enclave(request, settings, None)
-    second = await get_enclave(request, settings, None)
+    first = await _get_enclave(enclaves, settings, None)
+    second = await _get_enclave(enclaves, settings, None)
 
     assert first is second
 
 
 @pytest.mark.asyncio
 async def test_no_user_under_authentication_is_an_internal_error(
-    request_: Request, auth_settings: Settings, tmp_path: Path
+    enclaves: Enclaves, auth_settings: Settings, tmp_path: Path
 ):
-    # get_user_info raises before it would return None here, so this is a guard against a
+    # the user-info dependency raises before it would return None here, so this is a guard against a
     # wiring mistake -- and it must not fall back to the shared enclave, whose home is
     # destdir and holds every lecture on the server
     with pytest.raises(HTTPException) as excinfo:
-        await get_enclave(request_, auth_settings, None)
+        await _get_enclave(enclaves, auth_settings, None)
 
     assert excinfo.value.status_code == 500
     assert home_entries(tmp_path) == set()
-    assert request_.app.state.enclaves == {}
+    assert enclaves == {}
 
 
 @pytest.mark.asyncio
 async def test_a_known_subject_keeps_its_enclave_without_preparing_it_again(
-    request_: Request, auth_settings: Settings, tmp_path: Path
+    enclaves: Enclaves, auth_settings: Settings, tmp_path: Path
 ):
     # the rest of a lecture has to keep landing beside its first chunk, and its job has to
     # stay in the set the next request looks in
-    first = await get_enclave(request_, auth_settings, user("abc", None))
-    second = await get_enclave(request_, auth_settings, user("abc", "lecturer"))
+    first = await _get_enclave(enclaves, auth_settings, user("abc", None))
+    second = await _get_enclave(enclaves, auth_settings, user("abc", "lecturer"))
 
     assert first is second
     # no alias appears mid-lecture either: the second call was answered from the cache
@@ -113,9 +125,9 @@ async def test_a_known_subject_keeps_its_enclave_without_preparing_it_again(
 
 
 @pytest.mark.asyncio
-async def test_subjects_get_enclaves_of_their_own(request_: Request, auth_settings: Settings):
-    first = await get_enclave(request_, auth_settings, user("user-a", "same"))
-    second = await get_enclave(request_, auth_settings, user("user-b", "same"))
+async def test_subjects_get_enclaves_of_their_own(enclaves: Enclaves, auth_settings: Settings):
+    first = await _get_enclave(enclaves, auth_settings, user("user-a", "same"))
+    second = await _get_enclave(enclaves, auth_settings, user("user-b", "same"))
 
     assert first.recording_dir("foo") != second.recording_dir("foo")
 
@@ -127,7 +139,7 @@ async def test_subjects_get_enclaves_of_their_own(request_: Request, auth_settin
 
 @pytest.mark.asyncio
 async def test_two_first_requests_at_once_end_up_in_one_enclave(
-    mocker: MockerFixture, request_: Request, auth_settings: Settings
+    mocker: MockerFixture, enclaves: Enclaves, auth_settings: Settings
 ):
     # A lecturer's first requests arrive together -- the listing and the first chunks. If
     # each made an enclave of its own and the later one won, a job registered in the other
@@ -141,8 +153,8 @@ async def test_two_first_requests_at_once_end_up_in_one_enclave(
     )
 
     first, second = await asyncio.gather(
-        get_enclave(request_, auth_settings, user("abc", "lecturer")),
-        get_enclave(request_, auth_settings, user("abc", "lecturer")),
+        _get_enclave(enclaves, auth_settings, user("abc", "lecturer")),
+        _get_enclave(enclaves, auth_settings, user("abc", "lecturer")),
     )
 
     assert first is second
@@ -150,31 +162,31 @@ async def test_two_first_requests_at_once_end_up_in_one_enclave(
 
 @pytest.mark.asyncio
 async def test_the_enclave_is_found_again_by_the_digest_its_download_links_name(
-    request_: Request, auth_settings: Settings
+    enclaves: Enclaves, auth_settings: Settings
 ):
     # the browser follows a download link without a token, so the digest in the URL is all
     # there is to find the authority that issued its OTP
-    enclave = await get_enclave(request_, auth_settings, user("abc", "lecturer"))
+    enclave = await _get_enclave(enclaves, auth_settings, user("abc", "lecturer"))
 
     assert enclave.user_digest() == digest_of("abc")
-    assert await get_enclave_by_user_digest(request_, digest_of("abc")) is enclave
+    assert await _get_enclave_by_user_digest(enclaves, digest_of("abc")) is enclave
 
 
 @pytest.mark.asyncio
 async def test_a_digest_nobody_has_used_since_the_start_has_no_enclave(
-    request_: Request, auth_settings: Settings
+    enclaves: Enclaves, auth_settings: Settings
 ):
-    await get_enclave(request_, auth_settings, user("abc", "lecturer"))
+    await _get_enclave(enclaves, auth_settings, user("abc", "lecturer"))
 
-    assert await get_enclave_by_user_digest(request_, digest_of("someone-else")) is None
+    assert await _get_enclave_by_user_digest(enclaves, digest_of("someone-else")) is None
 
 
 @pytest.mark.asyncio
-async def test_looking_up_a_digest_makes_no_enclave(request_: Request):
+async def test_looking_up_a_digest_makes_no_enclave(enclaves: Enclaves):
     # anyone can follow a download link, so a lookup must not fill the server with enclaves
-    await get_enclave_by_user_digest(request_, digest_of("abc"))
+    await _get_enclave_by_user_digest(enclaves, digest_of("abc"))
 
-    assert await get_enclave_by_user_digest(request_, digest_of("abc")) is None
+    assert await _get_enclave_by_user_digest(enclaves, digest_of("abc")) is None
 
 
 # --- the facade -------------------------------------------------------------

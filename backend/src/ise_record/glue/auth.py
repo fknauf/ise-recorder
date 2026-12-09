@@ -2,12 +2,11 @@
 FastAPI dependables to do with authentication
 """
 
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, UTC
 import logging
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, NamedTuple
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import httpx2
 from pydantic import ValidationError
@@ -18,25 +17,11 @@ from ise_record.core.auth import (
     Unauthenticated,
     UserInfo,
 )
-from ise_record.settings import get_settings, OidcSettings, Settings
+from ise_record.glue.settings import SettingsDep
+from ise_record.settings import Settings
 
 logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
-
-
-class CachedUserInfo(NamedTuple):
-    """Entry in the queried-user cache"""
-
-    user_info: UserInfo | None
-    expiry: datetime
-
-
-@dataclass
-class OidcServerState:
-    """Oidc-specific state attached to the fastapi server"""
-
-    client: OidcClient | None = None
-    cached_users: dict[str, CachedUserInfo] = field(default_factory=dict[str, CachedUserInfo])
 
 
 def _unauthenticated():
@@ -52,48 +37,6 @@ def _provider_unreachable():
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Unable to contact the OpenID provider",
     )
-
-
-async def load_oidc_client(
-    app_state: Any,
-    oidc: OidcSettings | None,
-) -> OidcClient | None:
-    """
-    Attempt to load the oidc client into the application state. Done once at application start,
-    and if that fails again at request time until it worked once.
-    """
-    if oidc is None:
-        return None
-
-    cached: OidcClient | None = app_state.oidc.client
-    if cached is not None:
-        return cached
-
-    try:
-        # a subtlety here: Because of this await, another request could come between here and the
-        # point where the oidc config is cached in app_state and do a second oidc discovery. This
-        # is fine because they discover the same configuration, and also we attempt this once at
-        # application start, so the race only manifests if the OIDC provider is unreachable then.
-        client = await OidcClient.discover(
-            provider_url=oidc.provider_url,
-            audience=oidc.audience,
-            leeway_seconds=oidc.leeway_seconds,
-            http_timeout_seconds=oidc.http_timeout_seconds,
-        )
-    except httpx2.HTTPError, httpx2.InvalidURL, KeyError, ValueError, TypeError:
-        logger.exception("OpenID discovery failed; authenticated endpoints will return 503")
-        return None
-
-    app_state.oidc.client = client
-    logger.info("OpenID provider ready: issuer=%s", client.issuer)
-    return client
-
-
-async def get_oidc_client(
-    request: Request, settings: Annotated[Settings, Depends(get_settings)]
-) -> OidcClient | None:
-    """Return the cached provider configuration, discovering it if necessary."""
-    return await load_oidc_client(request.app.state, settings.oidc)
 
 
 def _combine_user_infos(token_user: UserInfo, provider_user: UserInfo | None) -> UserInfo:
@@ -124,10 +67,124 @@ def _combine_user_infos(token_user: UserInfo, provider_user: UserInfo | None) ->
     )
 
 
-async def get_user_info(
-    request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-    oidc_client: Annotated[OidcClient | None, Depends(get_oidc_client)],
+class CachedUserInfo(NamedTuple):
+    """Entry in the queried-user cache"""
+
+    user_info: UserInfo | None
+    expiry: datetime
+
+
+class OidcServerState:
+    """Oidc-specific state"""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.cached_client: OidcClient | None = None
+        self.cached_users = dict[str, CachedUserInfo]()
+
+    async def client(self) -> OidcClient | None:
+        """
+        Attempt to load the oidc client into the oidc state. Done once at application start,
+        and if that fails again at request time until it worked once.
+        """
+        if self.settings.oidc is None:
+            return None
+
+        if self.cached_client is not None:
+            return self.cached_client
+
+        try:
+            # a subtlety here: Because of this await, another request could come between here and
+            # the point where the oidc config is cached and do a second oidc discovery. This is
+            # fine because they discover the same configuration, and also we attempt this once at
+            # application start, so the race only manifests if the OIDC provider is unreachable
+            # then.
+            client = await OidcClient.discover(
+                provider_url=self.settings.oidc.provider_url,
+                audience=self.settings.oidc.audience,
+                leeway_seconds=self.settings.oidc.leeway_seconds,
+                http_timeout_seconds=self.settings.oidc.http_timeout_seconds,
+            )
+        except httpx2.HTTPError, httpx2.InvalidURL, KeyError, ValueError, TypeError:
+            logger.exception("OpenID discovery failed; authenticated endpoints will return 503")
+            return None
+
+        self.cached_client = client
+        logger.info("OpenID provider ready: issuer=%s", client.issuer)
+        return client
+
+    async def user(self, credentials: HTTPAuthorizationCredentials | None) -> UserInfo | None:
+        """
+        Get information about the logged-in user, or None if no auth is required. Throws 401 if
+        auth is required but the user is not authenticated and 503 if the oidc provider was not
+        reachable.
+        """
+
+        if not self.settings.auth_required:
+            return None
+        assert self.settings.oidc is not None
+
+        if credentials is None:
+            raise _unauthenticated()
+
+        oidc_client = await self.client()
+        if oidc_client is None:
+            raise _provider_unreachable()
+
+        token = credentials.credentials
+
+        try:
+            claims = await oidc_client.validate_access_token(token)
+            token_user = UserInfo.model_validate(claims)
+        except ProviderUnreachable as exc:
+            raise _provider_unreachable() from exc
+        except Unauthenticated as exc:
+            raise _unauthenticated() from exc
+        except ValidationError as exc:
+            raise _unauthenticated() from exc
+
+        if token_user.is_complete():
+            return token_user
+
+        now = datetime.now(UTC)
+        sub = token_user.sub
+
+        cached_user = self.cached_users.get(sub)
+
+        if cached_user is not None and cached_user.expiry > now:
+            provider_user = self.cached_users[sub].user_info
+        else:
+            provider_user = await oidc_client.query_userinfo(token, sub)
+
+            if provider_user is not None:
+                time_to_expiry = timedelta(seconds=self.settings.oidc.userinfo_cache_seconds)
+            else:
+                provider_user = cached_user.user_info if cached_user is not None else None
+                time_to_expiry = timedelta(minutes=5)
+
+            self.cached_users[sub] = CachedUserInfo(
+                user_info=provider_user,
+                expiry=now + time_to_expiry,
+            )
+
+        return _combine_user_infos(token_user=token_user, provider_user=provider_user)
+
+
+async def _get_oidc_server_state(settings: SettingsDep) -> OidcServerState:
+    state = OidcServerState(settings)
+
+    if settings.auth_required:
+        # Attempt to load openid config at application start instead of first request. This
+        # isn't strictly necessary but will log an error if the openid provider is unreachable.
+        await state.client()
+    else:
+        logger.warning("AUTH is disabled -- endpoints are unauthenticated")
+
+    return state
+
+
+async def _get_user_info(
+    oidc_state: OidcServerStateDep,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security_scheme)],
 ) -> UserInfo | None:
     """
@@ -135,51 +192,8 @@ async def get_user_info(
     required but the user is not authenticated and 503 if the oidc provider was not reachable.
     """
 
-    if not settings.auth_required:
-        return None
-    assert settings.oidc is not None
+    return await oidc_state.user(credentials)
 
-    if oidc_client is None:
-        raise _provider_unreachable()
 
-    if credentials is None:
-        raise _unauthenticated()
-
-    token = credentials.credentials
-
-    try:
-        claims = await oidc_client.validate_access_token(token)
-        token_user = UserInfo.model_validate(claims)
-    except ProviderUnreachable as exc:
-        raise _provider_unreachable() from exc
-    except Unauthenticated as exc:
-        raise _unauthenticated() from exc
-    except ValidationError as exc:
-        raise _unauthenticated() from exc
-
-    if token_user.is_complete():
-        return token_user
-
-    cached_users: dict[str, CachedUserInfo] = request.app.state.oidc.cached_users
-    now = datetime.now(UTC)
-    sub = token_user.sub
-
-    cached_user = cached_users.get(sub)
-
-    if cached_user is not None and cached_user.expiry > now:
-        provider_user = cached_users[sub].user_info
-    else:
-        provider_user = await oidc_client.query_userinfo(token, sub)
-
-        if provider_user is not None:
-            time_to_expiry = timedelta(seconds=settings.oidc.userinfo_cache_seconds)
-        else:
-            provider_user = cached_user.user_info if cached_user is not None else None
-            time_to_expiry = timedelta(minutes=5)
-
-        cached_users[sub] = CachedUserInfo(
-            user_info=provider_user,
-            expiry=now + time_to_expiry,
-        )
-
-    return _combine_user_infos(token_user=token_user, provider_user=provider_user)
+OidcServerStateDep = Annotated[OidcServerState, Depends(_get_oidc_server_state, scope="lifespan")]
+UserInfoDep = Annotated[UserInfo | None, Depends(_get_user_info)]

@@ -15,10 +15,10 @@ from urllib.parse import quote
 from aiorwlock import RWLock
 import anyio
 from anyio import Path
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, status
 from pydantic import Field
 
-from ise_record.core.auth import DownloadTotpAuthority, UserInfo
+from ise_record.core.auth import DownloadTotpAuthority
 from ise_record.core.recordings import (
     classify_disk_state,
     RecordingActivity,
@@ -28,8 +28,8 @@ from ise_record.core.recordings import (
     RecordingTracker,
 )
 from ise_record.core.user_home import prepare_user_home_dir
-from ise_record.glue.auth import get_user_info
-from ise_record.settings import get_settings, Settings
+from ise_record.glue.auth import UserInfoDep
+from ise_record.glue.settings import SettingsDep
 
 
 class DownloadLinks(NamedTuple):
@@ -176,10 +176,19 @@ class Enclave:
         return self._download_totp.verify(totp, recording)
 
 
-async def get_enclave(
-    request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-    user_info: Annotated[UserInfo | None, Depends(get_user_info)],
+def _get_enclave_registry() -> dict[str | None, Enclave]:
+    return dict[str | None, Enclave]()
+
+
+EnclaveRegistryDep = Annotated[
+    dict[str | None, Enclave], Depends(_get_enclave_registry, scope="lifespan")
+]
+
+
+async def _get_enclave(
+    enclaves: EnclaveRegistryDep,
+    settings: SettingsDep,
+    user_info: UserInfoDep,
 ) -> Enclave:
     """
     Get the enclave associated with the currently authenticated user, or in unauthenticated
@@ -191,7 +200,6 @@ async def get_enclave(
             detail="auth required but no authenticated user in get_enclave",
         )
 
-    enclaves: dict[str | None, Enclave] = request.app.state.enclaves
     digest = user_info.stable_digest() if user_info is not None else None
 
     if digest not in enclaves:
@@ -205,13 +213,11 @@ async def get_enclave(
     return enclaves[digest]
 
 
-async def get_enclave_by_user_digest(
-    request: Request,
+async def _get_enclave_by_user_digest(
+    enclaves: EnclaveRegistryDep,
     user_digest: Annotated[str, Field(pattern=r"\A[0-9a-f]+\z")],
 ) -> Enclave | None:
     """Get the enclave associated with the user_digest request parameter"""
-
-    enclaves = request.app.state.enclaves
 
     # A valid user_digest may not be in enclaves here if a download link is clicked before the
     # frontend requested a listing of downloads (which populates enclaves[user_digest]). In that
@@ -220,3 +226,7 @@ async def get_enclave_by_user_digest(
         return None
 
     return enclaves[user_digest]
+
+
+EnclaveDep = Annotated[Enclave, Depends(_get_enclave)]
+EnclaveByUserDigestDep = Annotated[Enclave | None, Depends(_get_enclave_by_user_digest)]

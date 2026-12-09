@@ -1,7 +1,6 @@
 """Admin-configurable server settings"""
 
 from enum import StrEnum
-from functools import lru_cache
 from os import PathLike
 import pathlib
 from typing import Annotated, Any
@@ -140,9 +139,3 @@ class Settings(BaseSettings):
     def auth_required(self) -> bool:
         """Whether clients must present an access token"""
         return self.auth != AuthBackend.DISABLED
-
-
-@lru_cache
-def get_settings() -> Settings:
-    """Cached settings loader"""
-    return Settings()

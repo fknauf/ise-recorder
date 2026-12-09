@@ -18,6 +18,7 @@ from io import BytesIO
 from pathlib import Path
 import shutil
 import threading
+from typing import Any
 from unittest.mock import ANY
 from urllib.parse import quote
 from zipfile import ZipFile
@@ -29,6 +30,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from pydantic import ValidationError
 import pytest
+import pytest_asyncio
 from pytest_mock import MockerFixture
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
@@ -36,8 +38,15 @@ from starlette.types import Message, Scope
 from ise_record.core.auth import UserInfo
 from ise_record.core.postprocess import Result, ResultReason
 from ise_record.core.recordings import RecordingActivity
-from ise_record.glue.enclave import Enclave
-from ise_record.glue.jobs import postprocessing_task
+from ise_record.glue.auth import _get_oidc_server_state  # pyright: ignore[reportPrivateUsage]
+from ise_record.glue.enclave import (
+    _get_enclave_registry,  # pyright: ignore[reportPrivateUsage]
+    Enclave,
+)
+from ise_record.glue.jobs import (
+    _get_jobs_semaphore,  # pyright: ignore[reportPrivateUsage]
+    postprocessing_task,
+)
 from ise_record.glue.recordings import purge_recording
 from ise_record.server import (
     _get_request_exit_stacks,  # pyright: ignore[reportPrivateUsage]
@@ -67,9 +76,12 @@ from .harness import (
     follow_raw_download,
     home_entries,
     job_in_flight,
+    lifespan_of,
+    lifespan_value,
     list_recordings,
     NAME_MAX_BYTES,
     names,
+    observed_app,
     Provider,
     purge,
     purge_in_flight,
@@ -89,7 +101,7 @@ ROUTE_PREFIX = "/foo"
 @pytest.fixture
 def app(settings: Settings) -> FastAPI:
     """A fresh application per test. Necessary because app carries mutable state."""
-    return create_app(settings)
+    return observed_app(settings)
 
 
 @pytest.fixture
@@ -143,7 +155,7 @@ def test_schedule_postprocessing(mocker: MockerFixture, client: TestClient, sett
     # can take the recording for a purge or a second render
     assert claimed_when_queued == [RecordingActivity.RENDERING]
     # the app's one semaphore, which is what makes the limit apply across all jobs and users
-    assert mock_add_task.call_args.args[4] is app_of(client).state.jobs_semaphore
+    assert mock_add_task.call_args.args[4] is lifespan_value(app_of(client), _get_jobs_semaphore)
 
 
 def test_a_render_answers_with_the_recording_now_rendering(
@@ -370,11 +382,16 @@ def test_a_chunk_larger_than_one_read_arrives_whole(client: TestClient, settings
 
 
 def request_scope(
-    method: str, path: str, query_string: bytes = b"", spec_version: str | None = None
+    state: dict[str, Any],
+    method: str,
+    path: str,
+    query_string: bytes = b"",
+    spec_version: str | None = None,
 ) -> Scope:
     """
     The ASGI scope of a request, for tests that talk ASGI to the app directly because they need
     control over how the body arrives or leaves, which a TestClient hands over in one go.
+    `state` is what lifespan_of yielded; a server hands each request a copy of it.
     """
     asgi = (
         {"version": "3.0"}
@@ -394,12 +411,12 @@ def request_scope(
         "headers": [(b"host", b"testserver")],
         "client": ("127.0.0.1", 50000),
         "server": ("testserver", 80),
-        "state": {},
+        "state": dict(state),
     }
 
 
-def chunk_upload_scope(recording: str, index: int) -> Scope:
-    return request_scope("PUT", chunk_url(recording, "stream", index))
+def chunk_upload_scope(state: dict[str, Any], recording: str, index: int) -> Scope:
+    return request_scope(state, "PUT", chunk_url(recording, "stream", index))
 
 
 @pytest.mark.asyncio
@@ -419,7 +436,8 @@ async def test_a_chunk_that_arrives_in_pieces_is_stored_whole(app: FastAPI, sett
     async def send(message: Message) -> None:
         outgoing.append(message)
 
-    await app(chunk_upload_scope("foo", 0), receive, send)
+    async with lifespan_of(app) as state:
+        await app(chunk_upload_scope(state, "foo", 0), receive, send)
 
     assert outgoing[0]["status"] == 204
     chunk = recording_dir(settings.destdir, "foo") / "stream" / "chunk.0000"
@@ -546,9 +564,7 @@ def test_a_chunk_for_a_recording_that_is_rendering_is_kept(client: TestClient, s
 
 
 @pytest.mark.asyncio
-async def test_a_chunk_that_breaks_off_leaves_nothing_behind(
-    app: FastAPI, client: TestClient, settings: Settings
-):
+async def test_a_chunk_that_breaks_off_leaves_nothing_behind(app: FastAPI, settings: Settings):
     # the client went away halfway through. What arrived must not turn up under a name a render
     # would take for a complete chunk, and is not worth keeping either: the frontend's retry
     # sends the whole chunk again. Left behind, it would pile up with every broken upload.
@@ -563,12 +579,13 @@ async def test_a_chunk_that_breaks_off_leaves_nothing_behind(
     async def send(_message: Message) -> None:
         return None
 
-    with pytest.raises(ClientDisconnect):
-        await app(chunk_upload_scope("foo", 3), receive, send)
+    async with lifespan_of(app) as state:
+        with pytest.raises(ClientDisconnect):
+            await app(chunk_upload_scope(state, "foo", 3), receive, send)
 
-    assert not list((recording_dir(settings.destdir, "foo") / "stream").iterdir())
-    # and the broken upload does not keep the recording claimed
-    assert activity_of(client, settings.destdir, "foo") == RecordingActivity.NONE
+        assert not list((recording_dir(settings.destdir, "foo") / "stream").iterdir())
+        # and the broken upload does not keep the recording claimed
+        assert activity_of(app, settings.destdir, "foo") == RecordingActivity.NONE
 
 
 def test_other_recordings_still_take_chunks_while_one_is_rendering(
@@ -658,45 +675,57 @@ def test_the_recordings_listing_is_forbidden_without_authentication(
 
 def test_two_apps_share_no_state(tmp_path: Path):
     # each app gets instances of its own, rather than one dict living on a class or module
-    first = create_app(Settings(destdir=anyio.Path(tmp_path), auth=AuthBackend.DISABLED))
-    second = create_app(Settings(destdir=anyio.Path(tmp_path), auth=AuthBackend.DISABLED))
+    first = observed_app(Settings(destdir=anyio.Path(tmp_path), auth=AuthBackend.DISABLED))
+    second = observed_app(Settings(destdir=anyio.Path(tmp_path), auth=AuthBackend.DISABLED))
 
-    assert first.state.enclaves is not second.state.enclaves
-    # one limit per app: a semaphore shared between apps would let one app's jobs hold up
-    # another's, and bind it to whichever event loop got to it first
-    assert first.state.jobs_semaphore is not second.state.jobs_semaphore
+    with TestClient(first), TestClient(second):
+        assert lifespan_value(first, _get_enclave_registry) is not lifespan_value(
+            second, _get_enclave_registry
+        )
+        # one limit per app: a semaphore shared between apps would let one app's jobs hold up
+        # another's, and bind it to whichever event loop got to it first
+        assert lifespan_value(first, _get_jobs_semaphore) is not lifespan_value(
+            second, _get_jobs_semaphore
+        )
+        assert lifespan_value(first, _get_oidc_server_state) is not lifespan_value(
+            second, _get_oidc_server_state
+        )
 
 
 @pytest.mark.asyncio
 async def test_the_app_allows_as_many_jobs_at_once_as_configured(tmp_path: Path):
-    semaphore = create_app(
+    app = observed_app(
         Settings(destdir=anyio.Path(tmp_path), auth=AuthBackend.DISABLED, max_parallel_jobs=3)
-    ).state.jobs_semaphore
+    )
 
-    # with a timeout, so a limit lower than configured fails the test rather than hang it
-    async with asyncio.timeout(1):
-        for _ in range(3):
-            await semaphore.acquire()
+    async with lifespan_of(app):
+        semaphore: asyncio.Semaphore = lifespan_value(app, _get_jobs_semaphore)
 
-    # three slots taken, so a fourth job would have to wait
-    assert semaphore.locked()
+        # with a timeout, so a limit lower than configured fails the test rather than hang it
+        async with asyncio.timeout(1):
+            for _ in range(3):
+                await semaphore.acquire()
+
+        # three slots taken, so a fourth job would have to wait
+        assert semaphore.locked()
 
 
 def test_requests_do_not_replace_the_app_state(client: TestClient, app: FastAPI):
-    # the listing and the render endpoint both resolve get_enclave, and a job claims its
-    # recording in the enclave it was handed; a request that swapped either out would strand
-    # the claim there
-    enclaves = app.state.enclaves
-    semaphore = app.state.jobs_semaphore
+    # the listing and the render endpoint both resolve the caller's enclave, and a job claims
+    # its recording in the enclave it was handed; a request that swapped either out would
+    # strand the claim there. lifespan_value fails unless each was made exactly once.
+    enclaves: dict[str | None, Enclave] = lifespan_value(app, _get_enclave_registry)
 
     client.post(render_url("missing"), json={})
+    # the request filed its enclave in the registry the lifespan made
     enclave = enclaves[None]
     client.post(render_url("missing"), json={})
     client.get("/api/recordings")
 
-    assert app.state.enclaves is enclaves
-    assert app.state.enclaves[None] is enclave
-    assert app.state.jobs_semaphore is semaphore
+    assert lifespan_value(app, _get_enclave_registry) is enclaves
+    assert enclaves[None] is enclave
+    lifespan_value(app, _get_jobs_semaphore)
+    lifespan_value(app, _get_oidc_server_state)
 
 
 def test_health_endpoint(client: TestClient):
@@ -1251,7 +1280,7 @@ class WatchedSlots:
 
 
 def test_a_job_waiting_for_a_slot_already_counts_as_rendering(
-    mocker: MockerFixture, auth_client: TestClient, provider: Provider, tmp_path: Path
+    mocker: MockerFixture, auth_settings: Settings, provider: Provider, tmp_path: Path
 ):
     # While it waits, the listing shows it as rendering and it cannot be purged -- both of
     # which ask for the recording's activity. A recording that was only claimed once it got
@@ -1262,12 +1291,15 @@ def test_a_job_waiting_for_a_slot_already_counts_as_rendering(
         autospec=True,
         return_value=Result(output_file=None, reason=ResultReason.SUCCESS),
     )
-    slots = WatchedSlots(lambda: activity_of(auth_client, home, "foo"))
-    app_of(auth_client).state.jobs_semaphore = slots
+    app = observed_app(auth_settings)
+    slots = WatchedSlots(lambda: activity_of(app, home, "foo"))
+    # in place of the app's semaphore, from startup on
+    app.dependency_overrides[_get_jobs_semaphore] = lambda: slots
 
-    token = provider.mint()
-    assert upload(auth_client, token).status_code == 204
-    assert schedule(auth_client, token).status_code == 202
+    with TestClient(app) as client:
+        token = provider.mint()
+        assert upload(client, token).status_code == 204
+        assert schedule(client, token).status_code == 202
 
     assert slots.seen_when_asked == [RecordingActivity.RENDERING]
 
@@ -1501,7 +1533,7 @@ def test_following_a_download_link_makes_no_enclave(auth_client: TestClient):
     # the download route takes no token, so anybody can make it look a digest up
     download_completed(auth_client, digest_of("nobody"), "GVS_2025", "0000000000")
 
-    assert app_of(auth_client).state.enclaves == {}
+    assert lifespan_value(app_of(auth_client), _get_enclave_registry) == {}
 
 
 def test_a_recording_that_was_never_listed_cannot_be_downloaded(
@@ -2049,7 +2081,7 @@ def test_following_a_raw_download_link_makes_no_enclave(auth_client: TestClient)
     # the download routes take no token, so anybody can make them look a digest up
     download_raw(auth_client, digest_of("nobody"), "GVS_2025", "0000000000")
 
-    assert app_of(auth_client).state.enclaves == {}
+    assert lifespan_value(app_of(auth_client), _get_enclave_registry) == {}
 
 
 @pytest.mark.parametrize(
@@ -2082,18 +2114,22 @@ def test_a_raw_link_that_does_not_parse_is_refused(
 LECTURER = UserInfo(sub=DEFAULT_SUBJECT, preferred_username="lecturer")
 
 
-def streaming_enclave(app: FastAPI, home: Path) -> Enclave:
-    """The caller's enclave, filed where the download route looks it up by digest."""
-    enclaves: dict[str | None, Enclave] = app.state.enclaves
-    return enclaves.setdefault(
-        DEFAULT_SUBJECT_DIGEST, Enclave(DEFAULT_SUBJECT_DIGEST, anyio.Path(home))
-    )
+@pytest_asyncio.fixture
+async def streaming_app(
+    auth_settings: Settings,
+) -> AsyncGenerator[tuple[FastAPI, dict[str, Any]]]:
+    """An authenticated app with its lifespan running in the test's event loop, and its state."""
+    app = observed_app(auth_settings)
+    async with lifespan_of(app) as state:
+        yield app, state
 
 
-def raw_download_scope(enclave: Enclave, recording: str, spec_version: str | None = None) -> Scope:
+def raw_download_scope(
+    state: dict[str, Any], enclave: Enclave, recording: str, spec_version: str | None = None
+) -> Scope:
     path = f"/api/downloads/{DEFAULT_SUBJECT_DIGEST}/{recording}/raw"
     query = f"totp={enclave.generate_totp(recording)}".encode()
-    return request_scope("GET", path, query, spec_version)
+    return request_scope(state, "GET", path, query, spec_version)
 
 
 def body_pieces(sent: list[Message]) -> list[Message]:
@@ -2108,12 +2144,12 @@ async def never() -> Message:
 
 @pytest.mark.asyncio
 async def test_a_recording_cannot_be_purged_while_its_raw_data_is_on_its_way(
-    auth_settings: Settings, tmp_path: Path
+    streaming_app: tuple[FastAPI, dict[str, Any]], tmp_path: Path
 ):
-    app = create_app(auth_settings)
+    app, state = streaming_app
     home = tmp_path / DEFAULT_SUBJECT_DIGEST
     rendered_recording(home, "GVS_2025")
-    enclave = streaming_enclave(app, home)
+    enclave = enclave_of(app, home)
     sent: list[Message] = []
     seen_mid_stream: list[tuple[RecordingActivity, int]] = []
 
@@ -2124,7 +2160,7 @@ async def test_a_recording_cannot_be_purged_while_its_raw_data_is_on_its_way(
             seen_mid_stream.append((enclave.activity("GVS_2025"), refused.value.status_code))
         sent.append(message)
 
-    await app(raw_download_scope(enclave, "GVS_2025"), never, send)
+    await app(raw_download_scope(state, enclave, "GVS_2025"), never, send)
 
     assert seen_mid_stream == [(RecordingActivity.ZIPPING, 409)]
     # the download went through to the end, and the recording is still all there
@@ -2146,13 +2182,13 @@ async def test_a_recording_cannot_be_purged_while_its_raw_data_is_on_its_way(
     ],
 )
 async def test_a_raw_download_the_browser_hangs_up_on_lets_go_of_the_recording(
-    auth_settings: Settings, tmp_path: Path, spec_version: str | None
+    streaming_app: tuple[FastAPI, dict[str, Any]], tmp_path: Path, spec_version: str | None
 ):
     # a lecturer who cancels the download and then purges the recording
-    app = create_app(auth_settings)
+    app, state = streaming_app
     home = tmp_path / DEFAULT_SUBJECT_DIGEST
     rendered_recording(home, "GVS_2025")
-    enclave = streaming_enclave(app, home)
+    enclave = enclave_of(app, home)
     sent: list[Message] = []
     hung_up = asyncio.Event()
 
@@ -2173,7 +2209,7 @@ async def test_a_raw_download_the_browser_hangs_up_on_lets_go_of_the_recording(
             hung_up.set()
 
     with pytest.raises(ClientDisconnect) if spec_version is not None else nullcontext():
-        await app(raw_download_scope(enclave, "GVS_2025", spec_version), receive, send)
+        await app(raw_download_scope(state, enclave, "GVS_2025", spec_version), receive, send)
 
     # cut short after the first piece
     assert [piece["more_body"] for piece in body_pieces(sent)] == [True]
