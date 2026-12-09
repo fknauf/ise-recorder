@@ -184,7 +184,7 @@ async def _get_oidc_server_state(settings: SettingsDep) -> OidcServerState:
 
 
 async def _get_user_info(
-    oidc_state: OidcServerStateDep,
+    oidc_state: Annotated[OidcServerState, Depends(_get_oidc_server_state, scope="lifespan")],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security_scheme)],
 ) -> UserInfo | None:
     """
@@ -195,5 +195,4 @@ async def _get_user_info(
     return await oidc_state.user(credentials)
 
 
-OidcServerStateDep = Annotated[OidcServerState, Depends(_get_oidc_server_state, scope="lifespan")]
 UserInfoDep = Annotated[UserInfo | None, Depends(_get_user_info)]
