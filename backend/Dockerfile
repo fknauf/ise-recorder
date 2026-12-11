@@ -28,8 +28,6 @@ RUN apk add --no-cache ffmpeg
 WORKDIR /app
 
 COPY --from=builder /app/.venv .venv
-COPY src/run_server.sh .
-ENV PATH="/app/.venv/bin:$PATH"
 
 # To be able to run as non-root by default. Normally we expect a bind mount at /app/data, in which
 # case the mounted directory's permissions will be used.
@@ -39,11 +37,16 @@ RUN mkdir data && \
 
 # Run as non-root by default. We expect this to be overridden in deployment.
 USER 1000:1000
-ENTRYPOINT [ "/app/run_server.sh" ]
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    UVICORN_HOST="0.0.0.0" \
+    UVICORN_PORT="8000"
+
+ENTRYPOINT [ "uvicorn", "ise_record.server:app" ]
 
 HEALTHCHECK \
     --interval=5m \
     --timeout=5s \
     --start-period=30s \
     --start-interval=5s \
-    CMD wget --spider --tries=1 "http://127.0.0.1:${PORT:-8000}${ISE_RECORD_ROUTE_PREFIX}/api/health"
+    CMD wget --spider --tries=1 "http://127.0.0.1:${UVICORN_PORT}${ISE_RECORD_ROUTE_PREFIX}/api/health"
