@@ -35,7 +35,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 # case the mounted directory's permissions will be used.
 RUN mkdir data && \
     chown 1000:1000 data && \
-    ln -s /usr/local/bin/ise-rerender rerender.py
+    ln -s /app/.venv/bin/ise-rerender rerender.py
 
 # Run as non-root by default. We expect this to be overridden in deployment.
 USER 1000:1000
