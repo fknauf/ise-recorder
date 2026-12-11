@@ -1,33 +1,35 @@
 FROM python:3.15-alpine AS base
 
-ENV PYTHONUNBUFFERED=1 \
-    PIP_ROOT_USER_ACTION=ignore
+ENV PYTHONUNBUFFERED=1
 
 FROM base AS builder
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-WORKDIR /build
-
-COPY pyproject.toml .
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip wheel --only-deps --wheel-dir=/wheels .
-
-COPY src src
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip wheel --no-deps --wheel-dir=/wheels .
-
-FROM base
-
-ENV PIP_NO_CACHE_DIR=1
+ENV UV_PYTHON_DOWNLOADS=0 \
+    UV_NO_DEV=1 \
+    UV_COMPILE_BYTECODE=1
 
 WORKDIR /app
 
+COPY uv.lock .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --no-editable
+
+COPY pyproject.toml .
+COPY src src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-editable
+
+FROM base
+
+RUN python -m compileall -q /usr/local/lib
 RUN apk add --no-cache ffmpeg
 
-RUN --mount=type=bind,from=builder,source=/wheels,target=/wheels \
-    pip install --no-index --find-links=/wheels ise_record && \
-    pip uninstall -y pip
+WORKDIR /app
 
+COPY --from=builder /app/.venv .venv
 COPY src/run_server.sh .
+ENV PATH="/app/.venv/bin:$PATH"
 
 # To be able to run as non-root by default. Normally we expect a bind mount at /app/data, in which
 # case the mounted directory's permissions will be used.
