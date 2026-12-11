@@ -8,7 +8,7 @@ dependencies = [
     "aiosmtplib~=5.1",
     "anyio~=4.16",
     "email-validator~=2.4",
-    "fastapi~=0.166",
+    "fastapi~=0.167",
     "httpx2~=2.18",
     "pathvalidate~=3.3",
     "pydantic-settings~=2.16",
@@ -30,7 +30,7 @@ test = [
 dev = [
     { include-group = "test" },
     "fastapi[standard]",
-    "pylint~=4.1",
+    "pylint~=4.2",
     "ruff~=0.17"
 ]
 
