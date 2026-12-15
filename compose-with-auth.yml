@@ -47,8 +47,9 @@ configs:
 services:
   frontend:
     image: code.rinderher.de/library/ise-recorder:${ISE_RECORD_TAG:-latest}
-    build: frontend
-    pull_policy: daily
+    build:
+      context: frontend
+      pull: true
     container_name: ise-recorder-frontend
     restart: unless-stopped
     ports:
@@ -66,8 +67,9 @@ services:
 
   backend:
     image: code.rinderher.de/library/ise-recorder-backend:${ISE_RECORD_TAG:-latest}
-    build: backend
-    pull_policy: daily
+    build:
+      context: backend
+      pull: true
     container_name: ise-recorder-backend
     init: true
     restart: unless-stopped

@@ -1,7 +1,6 @@
 FROM node:26-alpine AS base
 
 FROM base AS deps
-RUN apk update && apk add --no-cache libc6-compat
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -17,18 +16,17 @@ RUN npm run build
 
 FROM base AS runner
 
-RUN apk update && apk upgrade --no-cache
+ENV NODE_ENV=production
+RUN npm r -g npm
 
 WORKDIR /app
 
-ENV NODE_ENV=production
 RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
 
 #COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-RUN npm r -g npm
 
 USER nextjs
 
