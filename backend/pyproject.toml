@@ -8,13 +8,13 @@ dependencies = [
     "aiosmtplib>=5.1.3",
     "anyio>=4.16.0",
     "email-validator>=2.4.0",
-    "fastapi>=0.167.0",
+    "fastapi>=0.168.1",
     "httpx2>=2.18.1",
     "pathvalidate>=3.3.1",
     "pydantic-settings>=2.16.4",
     "PyJWT[crypto]~=2.15",
     "PyOTP~=2.12",
-    "uvicorn>=0.56.0",
+    "uvicorn>=0.57.0",
 ]
 
 [project.scripts]
